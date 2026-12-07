@@ -16,8 +16,8 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const finite = (v) => Number.isFinite(v);
 
 function pointOf(detection, index) {
-  const p = detection?.points?.[index];
-  return p && finite(p.x) && finite(p.y) ? p : null;
+  const point = detection?.points?.[index];
+  return point && finite(point.x) && finite(point.y) ? point : null;
 }
 
 function describe(detection) {
@@ -28,17 +28,17 @@ function describe(detection) {
   if (!wrist || !middleMcp) return null;
   const scale = Math.max(1e-4, Math.hypot(middleMcp.x - wrist.x, middleMcp.y - wrist.y));
   let cx = 0, cy = 0, count = 0;
-  for (const i of [0, 5, 9, 13, 17]) {
-    const p = pointOf(detection, i);
-    if (!p) continue;
-    cx += p.x; cy += p.y; count++;
+  for (const index of [0, 5, 9, 13, 17]) {
+    const point = pointOf(detection, index);
+    if (!point) continue;
+    cx += point.x; cy += point.y; count++;
   }
   if (!count) return null;
   const shape = [];
-  for (let i = 0; i < 21; i++) {
-    const p = pointOf(detection, i);
-    if (!p) return null;
-    shape.push((p.x - wrist.x) / scale, (p.y - wrist.y) / scale);
+  for (let index = 0; index < 21; index++) {
+    const point = pointOf(detection, index);
+    if (!point) return null;
+    shape.push((point.x - wrist.x) / scale, (point.y - wrist.y) / scale);
   }
   return {
     position: { x: cx / count, y: cy / count },
@@ -53,8 +53,8 @@ function describe(detection) {
 
 function shapeDistance(a, b) {
   let sum = 0;
-  for (let i = 0; i < a.length; i++) {
-    const delta = a[i] - b[i];
+  for (let index = 0; index < a.length; index++) {
+    const delta = a[index] - b[index];
     sum += delta * delta;
   }
   return Math.sqrt(sum / a.length);
@@ -62,14 +62,14 @@ function shapeDistance(a, b) {
 
 function pairCost(track, detection, timestamp, options) {
   const dt = Math.max(0, (timestamp - track.lastSeenAt) / 1000);
-  const px = track.position.x + clamp(track.velocity.x * dt, -0.3, 0.3);
-  const py = track.position.y + clamp(track.velocity.y * dt, -0.3, 0.3);
-  const distance = Math.hypot(detection.position.x - px, detection.position.y - py);
+  const predictedX = track.position.x + clamp(track.velocity.x * dt, -0.3, 0.3);
+  const predictedY = track.position.y + clamp(track.velocity.y * dt, -0.3, 0.3);
+  const distance = Math.hypot(detection.position.x - predictedX, detection.position.y - predictedY);
   if (distance > options.maxDistance) return Infinity;
   const shape = shapeDistance(track.shape, detection.shape);
   if (shape > options.maxShapeDistance) return Infinity;
-  const handMismatch = track.handedness && detection.handedness && track.handedness !== detection.handedness;
-  return distance + shape * 0.16 + (handMismatch ? options.handednessPenalty : 0);
+  const handednessMismatch = track.handedness && detection.handedness && track.handedness !== detection.handedness;
+  return distance + shape * 0.16 + (handednessMismatch ? options.handednessPenalty : 0);
 }
 
 function bestAssignment(tracks, detections, timestamp, options) {
@@ -77,23 +77,18 @@ function bestAssignment(tracks, detections, timestamp, options) {
   let best = Array(detections.length).fill(-1);
   const assigned = new Set();
   const current = Array(detections.length).fill(-1);
-
   function visit(index, cost) {
     if (cost >= bestCost) return;
-    if (index === detections.length) {
-      bestCost = cost;
-      best = current.slice();
-      return;
-    }
+    if (index === detections.length) { bestCost = cost; best = current.slice(); return; }
     current[index] = -1;
     visit(index + 1, cost + options.unmatchedCost);
-    for (let ti = 0; ti < tracks.length; ti++) {
-      if (assigned.has(ti)) continue;
-      const c = pairCost(tracks[ti], detections[index], timestamp, options);
-      if (!finite(c) || c >= options.unmatchedCost) continue;
-      assigned.add(ti); current[index] = ti;
-      visit(index + 1, cost + c);
-      assigned.delete(ti);
+    for (let trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
+      if (assigned.has(trackIndex)) continue;
+      const candidateCost = pairCost(tracks[trackIndex], detections[index], timestamp, options);
+      if (!finite(candidateCost) || candidateCost >= options.unmatchedCost) continue;
+      assigned.add(trackIndex); current[index] = trackIndex;
+      visit(index + 1, cost + candidateCost);
+      assigned.delete(trackIndex);
     }
   }
   visit(0, 0);
@@ -123,25 +118,24 @@ export class TrackManager {
    */
   update(input, timestamp) {
     const options = this.options;
-    const detections = (Array.isArray(input) ? input : []).slice(0, options.maxHands)
-      .map(describe).filter(Boolean);
+    const detections = (Array.isArray(input) ? input : []).slice(0, options.maxHands).map(describe).filter(Boolean);
     const active = [...this.tracks.values()].sort((a, b) => a.id.localeCompare(b.id));
     const assignment = bestAssignment(active, detections, timestamp, options);
     const usedTracks = new Set();
     const removedTrackIds = this.pendingRemovedIds.splice(0);
 
-    for (let di = 0; di < detections.length; di++) {
-      const detection = detections[di];
-      const ti = assignment[di];
+    for (let detectionIndex = 0; detectionIndex < detections.length; detectionIndex++) {
+      const detection = detections[detectionIndex];
+      const trackIndex = assignment[detectionIndex];
       let track;
-      if (ti >= 0) {
-        track = active[ti];
+      if (trackIndex >= 0) {
+        track = active[trackIndex];
         usedTracks.add(track.id);
         const elapsed = Math.max(1, timestamp - track.lastSeenAt) / 1000;
-        const vx = (detection.position.x - track.position.x) / elapsed;
-        const vy = (detection.position.y - track.position.y) / elapsed;
-        track.velocity.x = track.velocity.x * 0.35 + vx * 0.65;
-        track.velocity.y = track.velocity.y * 0.35 + vy * 0.65;
+        const velocityX = (detection.position.x - track.position.x) / elapsed;
+        const velocityY = (detection.position.y - track.position.y) / elapsed;
+        track.velocity.x = track.velocity.x * 0.35 + velocityX * 0.65;
+        track.velocity.y = track.velocity.y * 0.35 + velocityY * 0.65;
         track.hits++;
         track.status = track.hits >= options.confirmationHits ? 'tracked' : 'tentative';
         track.missedFrames = 0;
@@ -177,6 +171,12 @@ export class TrackManager {
 
     for (const track of active) {
       if (usedTracks.has(track.id)) continue;
+      // A tentative observation has not earned a persistent identity yet.
+      if (track.status === 'tentative') {
+        this.tracks.delete(track.id);
+        removedTrackIds.push(track.id);
+        continue;
+      }
       track.missedFrames++;
       track.ageFrames++;
       track.confidence *= 0.85;
