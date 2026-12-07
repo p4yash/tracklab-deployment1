@@ -39,7 +39,7 @@ const app = {
   perf: new PerfMonitor(),
   scenes: {},
   ws: null, scene: null, mode: null, frame: null,
-  lastDetect: 0, trackerMsg: '', running: false,
+  lastDetect: 0, freshAt: 0, trackerMsg: '', running: false,
 };
 window.__tracklab = app; // handy for debugging from the console
 
@@ -272,7 +272,15 @@ function loop(now) {
       hands = app.tracker.detect(app.camera.video, now, app.settings.mirror && app.camera.mirrored);
       if (hands) app.lastDetect = now;
     }
-    frame = hands ? app.engine.update(hands, now, true) : { ...app.engine.frame, events: [] };
+    if (hands) {
+      app.freshAt = now;
+      frame = app.engine.update(hands, now, true);
+    } else if (now - app.freshAt > 300) {
+      // No fresh detection for a while: never keep stale hands alive.
+      frame = { ...app.engine.frame, hands: [], primary: null, events: [] };
+    } else {
+      frame = { ...app.engine.frame, events: [] };
+    }
     if (hands) setTrackStatus(hands.length ? 'live' : 'search', hands.length ? `${hands.length} হাত ট্র্যাক হচ্ছে` : 'হাত দেখান…');
   } else {
     const active = now - pointer.lastSeen < 2500 || pointer.touches.size > 0;

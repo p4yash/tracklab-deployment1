@@ -1,8 +1,8 @@
 // HandTracker — MediaPipe Hand Landmarker (Tasks Vision 0.10.14), loaded from LOCAL files.
-// Order of attempts: local engine+model (works offline) → CDN fallback (online only).
-// GPU delegate first, CPU fallback (some Mali GPUs on budget Android phones fail on GPU).
+// Local engine/model are tried first, with CDN fallback; GPU delegate falls back to CPU.
 
 import { LandmarkSmoother } from './one-euro.js';
+import { TrackManager } from './track-manager.js';
 
 const LOCAL_ENGINE = new URL('../../vendor/mediapipe/vision_bundle.mjs', import.meta.url).href;
 const LOCAL_WASM = new URL('../../vendor/mediapipe/wasm', import.meta.url).href;
@@ -13,17 +13,18 @@ const CDN_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmark
 export class HandTracker {
   constructor() {
     this.landmarker = null;
-    this.status = 'idle';     // idle | loading | ready | error
-    this.source = '';         // 'local' | 'cdn'
+    this.status = 'idle';
+    this.source = '';
     this.delegate = '';
     this.numHands = 2;
     this.confidence = 0.5;
     this.lastTs = 0;
     this.lastVideoTime = -1;
     this.smoothing = 0.6;
-    this.slots = [null, null];
-    this.smoothers = [new LandmarkSmoother(), new LandmarkSmoother()];
+    this.trackManager = new TrackManager();
+    this.smoothers = new Map();
     this.inferenceMs = 0;
+    this.lastDetectionError = null;
   }
 
   load(onStatus = () => {}) {
@@ -66,13 +67,13 @@ export class HandTracker {
       } catch (e) { console.warn(`[tracker] engine ${t.name} failed`, e); }
     }
     this.status = 'error';
-    onStatus('error', 'হ্যান্ড-ট্র্যাকিং মডেল লোড হয়নি। পেজ রিলোড করুন; টাচ/মাউস কন্ট্রোল এখনো কাজ করবে।');
+    onStatus('error', 'হ্যান্ড-ট্র্যাকিং মডেল লোড হয়নি। পেজ রিলোড করুন; টাচ/মাউস কন্ট্রোল ব্যবহার করতে পারেন।');
     return false;
   }
 
   async configure({ numHands, confidence } = {}) {
-    if (numHands) this.numHands = numHands;
-    if (confidence) this.confidence = confidence;
+    if (numHands !== undefined) this.numHands = numHands;
+    if (confidence !== undefined) this.confidence = confidence;
     if (!this.landmarker) return;
     await this.landmarker.setOptions({
       numHands: this.numHands,
@@ -82,58 +83,75 @@ export class HandTracker {
     });
   }
 
-  setSmoothing(v) { this.smoothing = v; this.smoothers.forEach((s) => s.setAmount(v)); }
+  setSmoothing(value) {
+    this.smoothing = value;
+    for (const smoother of this.smoothers.values()) smoother.setAmount(value);
+  }
 
-  reset() { this.slots = [null, null]; this.smoothers.forEach((s) => s.reset()); this.lastVideoTime = -1; }
+  reset() {
+    this.trackManager.reset();
+    for (const smoother of this.smoothers.values()) smoother.reset();
+    this.smoothers.clear();
+    this.lastVideoTime = -1;
+    this.lastDetectionError = null;
+  }
 
   /**
-   * Runs detection on the current video frame. Returns null when no new frame was processed
-   * (same video frame or engine not ready), otherwise an array of smoothed hands:
-   * { points:[{x,y,z}] (0..1, mirrored if requested), handedness, score, slot }
+   * Returns null when no new detector result is available or detection failed.
+   * A successful empty detection returns [] (with lifecycle metadata). Output
+   * hands are fresh only; short-gap poses live in lifecycle metadata as predicted.
    */
   detect(video, nowMs, mirror) {
     if (!this.landmarker || video.readyState < 2) return null;
-    if (video.currentTime === this.lastVideoTime) return null; // skip duplicate frames
+    if (video.currentTime === this.lastVideoTime) return null;
     this.lastVideoTime = video.currentTime;
-    const ts = Math.max(nowMs, this.lastTs + 1); // MediaPipe needs strictly increasing timestamps
-    this.lastTs = ts;
-    const t0 = performance.now();
-    let res;
-    try { res = this.landmarker.detectForVideo(video, ts); } catch (e) { console.warn(e); return null; }
-    this.inferenceMs = this.inferenceMs * 0.8 + (performance.now() - t0) * 0.2;
+    const timestamp = Math.max(nowMs, this.lastTs + 1);
+    this.lastTs = timestamp;
+    const start = performance.now();
+    let result;
+    try {
+      result = this.landmarker.detectForVideo(video, timestamp);
+      this.lastDetectionError = null;
+    } catch (error) {
+      this.lastDetectionError = error;
+      console.warn('[tracker] detection failed', error);
+      return null;
+    }
+    this.inferenceMs = this.inferenceMs * 0.8 + (performance.now() - start) * 0.2;
 
-    const raw = (res.landmarks || []).map((lm, i) => ({
-      points: mirror ? lm.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z })) : lm,
-      handedness: res.handedness?.[i]?.[0]?.categoryName || '',
-      score: res.handedness?.[i]?.[0]?.score ?? 1,
+    const detections = (result.landmarks || []).map((landmarks, index) => ({
+      points: landmarks.map((point) => ({ x: mirror ? 1 - point.x : point.x, y: point.y, z: point.z || 0 })),
+      handedness: result.handedness?.[index]?.[0]?.categoryName || '',
+      score: result.handedness?.[index]?.[0]?.score ?? 1,
     }));
+    const lifecycle = this.trackManager.update(detections, timestamp);
+    for (const id of lifecycle.removedTrackIds) {
+      const smoother = this.smoothers.get(id);
+      smoother?.reset();
+      this.smoothers.delete(id);
+    }
 
-    // Keep each physical hand in a stable slot (nearest wrist), so smoothing never jumps between hands.
-    const used = new Set();
-    const next = [null, null];
-    for (const h of raw) {
-      let best = -1, bestD = 0.25;
-      for (let s = 0; s < 2; s++) {
-        const prev = this.slots[s];
-        if (!prev || used.has(s)) continue;
-        const d = Math.hypot(prev.points[0].x - h.points[0].x, prev.points[0].y - h.points[0].y);
-        if (d < bestD) { bestD = d; best = s; }
+    const freshTracks = lifecycle.tracks.filter((track) => track.detection && track.source === 'detected')
+      .sort((a, b) => a.firstSeenAt - b.firstSeenAt || a.id.localeCompare(b.id));
+    const hands = freshTracks.map((track, slot) => {
+      let smoother = this.smoothers.get(track.id);
+      if (!smoother) {
+        smoother = new LandmarkSmoother();
+        smoother.setAmount(this.smoothing);
+        this.smoothers.set(track.id, smoother);
       }
-      if (best < 0) best = !this.slots[0] && !used.has(0) ? 0 : (!this.slots[1] && !used.has(1) ? 1 : (used.has(0) ? 1 : 0));
-      if (used.has(best)) continue;
-      used.add(best);
-      if (!this.slots[best]) this.smoothers[best].reset();
-      next[best] = { ...h, slot: best, miss: 0, points: this.smoothers[best].smooth(h.points, ts) };
-    }
-    // Brief dropouts (1–3 frames) keep the last pose instead of flickering the hand off and on.
-    for (let s = 0; s < 2; s++) {
-      if (next[s]) continue;
-      const prev = this.slots[s];
-      if (prev && prev.miss < 3) next[s] = { ...prev, miss: prev.miss + 1 };
-      else this.smoothers[s].reset();
-    }
-    this.slots = next;
-    return next.filter(Boolean);
+      return {
+        ...track.detection,
+        id: track.id,
+        trackId: track.id,
+        trackStatus: track.status,
+        source: 'detected',
+        slot,
+        points: smoother.smooth(track.detection.points, timestamp),
+      };
+    });
+    Object.defineProperty(hands, 'lifecycle', { value: lifecycle, enumerable: false });
+    return hands;
   }
 }
 
