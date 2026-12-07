@@ -1,16 +1,12 @@
-// TrackLab service worker — makes the studio work offline after the first visit.
-// • App shell (HTML, CSS, JS modules, fonts, icons) is pre-cached on install.
-// • Heavy files (MediaPipe WASM ~9 MB, hand model ~7.5 MB, three.js) are cached the first
-//   time they are used, then always served from the cache (cache-first).
-// • Bump VERSION whenever the app files change so phones pick up the new build.
-const VERSION = 'tracklab-v4.3';
+// TrackLab Service Worker: versioned shell resources for offline availability.
+const VERSION = 'tracklab-v4.3-t1';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
   './css/base.css', './css/studio.css',
   './assets/icons/icon.svg', './assets/icons/icon-192.png',
   './src/app/studio.js', './src/app/perf.js', './src/camera/camera.js',
   './src/gestures/gesture-engine.js', './src/gestures/mapping.js',
-  './src/tracking/hand-tracker.js', './src/tracking/one-euro.js',
+  './src/tracking/hand-tracker.js', './src/tracking/one-euro.js', './src/tracking/track-manager.js',
   './src/scenes/scene.js', './src/scenes/particles.js', './src/scenes/blackhole.js',
   './src/scenes/magic.js', './src/scenes/morph.js', './src/scenes/solar.js', './src/scenes/objects.js',
   './src/ui/overlay.js', './src/ui/panels.js',
@@ -24,54 +20,60 @@ const SHELL = [
 const HEAVY = /\/(vendor|assets)\//;
 const CDN = /^https:\/\/(cdn\.jsdelivr\.net|storage\.googleapis\.com)\//;
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => Promise.all(SHELL.map((u) => c.add(u).catch(() => {})))).then(() => self.skipWaiting()));
+self.addEventListener('install', (event) => {
+  event.waitUntil(caches.open(VERSION).then((cache) => Promise.all(SHELL.map((url) => cache.add(url).catch(() => {})))).then(() => self.skipWaiting()));
 });
 
-self.addEventListener('activate', (e) => {
-  e.waitUntil((async () => {
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
     const keep = await caches.open(VERSION);
-    for (const k of await caches.keys()) {
-      if (k === VERSION) continue;
-      // carry big runtime files (wasm, model) over to the new cache instead of downloading them again
-      const old = await caches.open(k);
-      for (const req of await old.keys()) if (/\.(wasm|task)$/.test(new URL(req.url).pathname)) { const r = await old.match(req); if (r) await keep.put(req, r); }
-      await caches.delete(k);
+    for (const key of await caches.keys()) {
+      if (key === VERSION) continue;
+      const old = await caches.open(key);
+      for (const request of await old.keys()) {
+        if (/\.(wasm|task)$/.test(new URL(request.url).pathname)) {
+          const response = await old.match(request);
+          if (response) await keep.put(request, response);
+        }
+      }
+      await caches.delete(key);
     }
     await self.clients.claim();
   })());
 });
 
-self.addEventListener('fetch', (e) => {
-  const req = e.request;
-  if (req.method !== 'GET' || req.headers.has('range')) return;
-  const url = new URL(req.url);
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET' || request.headers.has('range')) return;
+  const url = new URL(request.url);
   const same = url.origin === self.location.origin;
-  if (!same && !CDN.test(req.url)) return;
+  if (!same && !CDN.test(request.url)) return;
   if (same && url.pathname.startsWith('/.netlify/')) return;
 
-  // Pages: network first (fresh deploys), cache as offline fallback.
-  if (req.mode === 'navigate') {
+  if (request.mode === 'navigate') {
     const isHome = /\/(index\.html)?$/.test(url.pathname);
-    e.respondWith(fetch(req).then((r) => {
-      if (r.ok) { const copy = r.clone(); caches.open(VERSION).then((c) => c.put(isHome ? './index.html' : req, copy)); }
-      return r;
-    })
-      .catch(async () => (await caches.match(req, { ignoreSearch: true })) || caches.match('./index.html')));
+    event.respondWith(fetch(request).then((response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(VERSION).then((cache) => cache.put(isHome ? './index.html' : request, copy));
+      }
+      return response;
+    }).catch(async () => (await caches.match(request, { ignoreSearch: true })) || caches.match('./index.html')));
     return;
   }
-  // Heavy / third-party files: cache first.
   if (!same || HEAVY.test(url.pathname)) {
-    e.respondWith(caches.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req).then((r) => {
-      if (r.ok || r.type === 'opaque') { const copy = r.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
-      return r;
+    event.respondWith(caches.match(request, { ignoreSearch: true }).then((hit) => hit || fetch(request).then((response) => {
+      if (response.ok || response.type === 'opaque') {
+        const copy = response.clone();
+        caches.open(VERSION).then((cache) => cache.put(request, copy));
+      }
+      return response;
     })));
     return;
   }
-  // App code + styles: stale-while-revalidate.
-  e.respondWith(caches.open(VERSION).then(async (c) => {
-    const hit = await c.match(req, { ignoreSearch: true });
-    const net = fetch(req).then((r) => { if (r.ok) c.put(req, r.clone()); return r; }).catch(() => hit);
-    return hit || net;
+  event.respondWith(caches.open(VERSION).then(async (cache) => {
+    const hit = await cache.match(request, { ignoreSearch: true });
+    const network = fetch(request).then((response) => { if (response.ok) cache.put(request, response.clone()); return response; }).catch(() => hit);
+    return hit || network;
   }));
 });

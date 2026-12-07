@@ -68,6 +68,14 @@ test('tracks transition to lost and are removed after the bounded retention wind
   assert.equal(expired.tracks.length, 0);
 });
 
+test('tentative tracks are removed immediately on first miss', () => {
+  const manager = new TrackManager({ confirmationHits: 2 });
+  const tentativeId = ids(manager.update([hand(0.4)], 0))[0];
+  const missed = manager.update([], 33);
+  assert.deepEqual(missed.removedTrackIds, [tentativeId]);
+  assert.equal(missed.tracks.length, 0);
+});
+
 test('reset reports removed IDs and never reuses IDs', () => {
   const manager = new TrackManager();
   const oldId = ids(manager.update([hand(0.5)], 0))[0];

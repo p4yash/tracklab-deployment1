@@ -1,7 +1,7 @@
 # TrackLab — Plan
 
 ## Version note
-The true version is the `VERSION` in `sw.js` (currently `tracklab-v4.3`, and `src/scenes/objects.js` exists). `AGENTS.md` may still say v4.2 — treat `sw.js` as the source of truth and update `AGENTS.md` to v4.3 as part of the first task that touches it.
+The true version is the `VERSION` in `sw.js` (currently `tracklab-v4.3-t1`, and `src/scenes/objects.js` exists). `AGENTS.md` version tracks the current app baseline. The single-HTML build generator is not present in this checkout; do not replace it without approval.
 
 ## Run in this order
 Work on ONE task per session. Details for each task are in `docs/AGENT_BOOK.md` (T3 onward) and `docs/AGENT_BOOK_PART1_T1-T2.md` (T1, T2).
@@ -31,10 +31,9 @@ Short list if the budget is very low: T1, T2, T3, C1, F1, T5.
 Full rules are in `AGENTS.md` and `.github/copilot-instructions.md`. Static site, no bundler, no new dependencies, Bengali UI, small edits, never edit `vendor/`, never invent numbers, mark untested work "beta".
 
 ## Missing tooling note
-Tasks refer to `tools/make-single-html.mjs`, `tests/`, and `docs/RESEARCH.md`. If any of these do not exist, say so in your summary. Do not silently invent a replacement for `tools/make-single-html.mjs`; create `tests/` and `docs/RESEARCH.md` only as the task requires.
+Tasks refer to `tools/make-single-html.mjs`, `tests/`, and `docs/RESEARCH.md`. The generator is absent; the research log and focused tests were added for T1. Do not silently invent a replacement generator.
 
 ## Checkpoints
-(One line per finished task: date · task · what changed · tests status.)
+- 2026-12-07 · T1 implementation · stable track IDs, track-keyed smoothing/gesture state, predicted input suppression; automated tests not run in this environment.
 
 ## HANDOFF
-(Write here only if the budget is running out: what is done / what remains / next step.)
