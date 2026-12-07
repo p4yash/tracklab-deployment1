@@ -75,32 +75,31 @@ export class GestureEngine {
         gesture: state.gesture, since: state.since });
     }
 
-    if (isNew) {
-      const remove = new Set(lifecycle?.removedTrackIds || []);
-      for (const [trackId, info] of trackInfo) {
-        if (info.status === 'lost') remove.add(trackId);
+    const remove = new Set(lifecycle?.removedTrackIds || []);
+    for (const [trackId, info] of trackInfo) {
+      if (info.status === 'lost') remove.add(trackId);
+    }
+    for (const [trackId, state] of this.states) {
+      const info = trackInfo.get(trackId);
+      if (remove.has(trackId)) {
+        this._closeGesture(state, now, events, trackId, this._slotFor(trackId, hands, info));
+        this.states.delete(trackId);
+        continue;
       }
+      if (!isNew) continue;
+      const predicted = info?.status === 'predicted' || hands.some((h) => (h.trackId || h.id) === trackId && h.source === 'predicted');
+      if (predicted) {
+        this._closeGesture(state, now, events, trackId, this._slotFor(trackId, hands, info));
+        state.candidate = 'NONE'; state.candFrames = 0; state.prevCenter = null;
+      }
+    }
+    // Compatibility for callers without lifecycle metadata: absent hands are gone.
+    if (isNew && !lifecycle) {
+      const present = new Set(out.map((hand) => hand.trackId));
       for (const [trackId, state] of this.states) {
-        const info = trackInfo.get(trackId);
-        const predicted = info?.status === 'predicted' || hands.some((h) => (h.trackId || h.id) === trackId && h.source === 'predicted');
-        if (predicted) {
-          this._closeGesture(state, now, events, trackId, this._slotFor(trackId, hands, info));
-          state.candidate = 'NONE'; state.candFrames = 0; state.prevCenter = null;
-          continue;
-        }
-        if (remove.has(trackId)) {
-          this._closeGesture(state, now, events, trackId, this._slotFor(trackId, hands, info));
-          this.states.delete(trackId);
-        }
-      }
-      // Compatibility for callers without lifecycle metadata: absent hands are gone.
-      if (!lifecycle) {
-        const present = new Set(out.map((hand) => hand.trackId));
-        for (const [trackId, state] of this.states) {
-          if (present.has(trackId) || trackId === this.virtualTrackId) continue;
-          this._closeGesture(state, now, events, trackId, 0);
-          this.states.delete(trackId);
-        }
+        if (present.has(trackId) || trackId === this.virtualTrackId) continue;
+        this._closeGesture(state, now, events, trackId, 0);
+        this.states.delete(trackId);
       }
     }
     out.sort((a, b) => a.slot - b.slot);
